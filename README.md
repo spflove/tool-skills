@@ -14,6 +14,14 @@ tool-skills/
     └── scripts/          # 可选
 ```
 
+## Skills
+
+| Skill | 说明 |
+|-------|------|
+| `dcu-nodes-able-show` | 读取飞书 wiki 节点表，SSH 查 DCU 算力/显存占用，输出空闲报告 |
+| `errors-fingerprint-sum` | 飞书精度得分表报错行归类与指纹聚合，生成 markdown 报告 |
+| `eval-fs-scores` | 同步飞书精度得分表到写入表（回填数据集与时间戳） |
+
 ## 使用方式
 
 - 将某个 Skill 目录复制到 `~/.cursor/skills/<skill-name>/`（个人全局），或项目下的 `.cursor/skills/<skill-name>/` / `.claude/skills/<skill-name>/`

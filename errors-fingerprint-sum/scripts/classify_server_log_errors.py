@@ -148,8 +148,9 @@ _SCHEDULER_DIED_INIT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# 兼容 `KERNEL VMFault !!!!` 与尾部常见的 `KERNEL VMFault Analysis END !!!!`
 _KERNEL_VMFAULT_RE = re.compile(
-    r"KERNEL\s+VMFault\s*!+",
+    r"KERNEL\s+VMFault(?:\s*!+|\s+Analysis[^\n]*)",
     re.IGNORECASE,
 )
 _INVALID_ADDR_ACCESS_RE = re.compile(
@@ -158,6 +159,46 @@ _INVALID_ADDR_ACCESS_RE = re.compile(
 )
 _VMFAULT_HSA_QUEUE_RE = re.compile(
     r"VMFault\s+HSA\s+QUEUE\s+ANALYSIS[^\n]*",
+    re.IGNORECASE,
+)
+
+# HCU rope JIT：bfloat16 不在允许 dtype 列表（仅 float32）
+_HCU_ROPE_BF16_ROOT_RE = re.compile(
+    r"(?:- Root cause:\s*)?Dtype value \[bfloat16\] not in the allowed options:\s*\[[^\]]*float32[^\]]*\]",
+    re.IGNORECASE,
+)
+_HCU_ROPE_TVM_RE = re.compile(
+    r"tvm\.error\.InternalError:\s*Tensor match failed[^\n]*rope\.cuh[^\n]*",
+    re.IGNORECASE,
+)
+
+# MoE expert 权重 copy_ 时 shape 与当前 TP/量化布局不一致（常为 2×）
+_MOE_WEIGHT_SHAPE_RE = re.compile(
+    r"RuntimeError:\s*The size of tensor a \(\d+\) must match the size of tensor b \(\d+\)[^\n]*",
+    re.IGNORECASE,
+)
+_MOE_WEIGHT_SHAPE_LOOSE_RE = re.compile(
+    r"The size of tensor a \(\d+\) must match the size of tensor b \(\d+\)[^\n]*",
+    re.IGNORECASE,
+)
+
+# Cuda graph capture 时 matmul dtype 混用（如 BFloat16 != Half）
+_CUDA_GRAPH_DTYPE_RE = re.compile(
+    r"(?:Exception:\s*)?Capture cuda graph failed:\s*expected mat1 and mat2 to have the same dtype[^\n]*",
+    re.IGNORECASE,
+)
+_MATMUL_DTYPE_MISMATCH_RE = re.compile(
+    r"(?:RuntimeError:\s*)?expected mat1 and mat2 to have the same dtype, but got:[^\n]+",
+    re.IGNORECASE,
+)
+
+# hcu_mla backend 要求固定 page_size，但构造时仍为 None
+_HCU_MLA_PAGE_SIZE_RE = re.compile(
+    r"ValueError:\s*hcu_mla backend requires page_size=\d+, but got[^\n]*",
+    re.IGNORECASE,
+)
+_HCU_MLA_PAGE_SIZE_LOOSE_RE = re.compile(
+    r"hcu_mla backend requires page_size=\d+, but got[^\n]*",
     re.IGNORECASE,
 )
 
@@ -184,6 +225,11 @@ _FORCE_KILL_PROCESS_RE = re.compile(
 )
 _SIGTERM_TRIGGER_RE = re.compile(
     r"(?:trigger received signal=SIGTERM|send sigterm to process[^\n]*)",
+    re.IGNORECASE,
+)
+# sglang/uvicorn 优雅退出常见文案（无更具体根因时归 process_killed）
+_SIGTERM_RECEIVED_RE = re.compile(
+    r"(?:Received SIGTERM[^\n]*|SIGTERM received[^\n]*)",
     re.IGNORECASE,
 )
 
@@ -284,6 +330,37 @@ _STAGE_HINTS = (
         ),
     ),
     (
+        "cuda_graph_capture",
+        (
+            "Capture cuda graph failed",
+            "capture_cuda_graphs",
+            "capture_decode_graph",
+            "capture_prefill_graph",
+            "init_cuda_graphs",
+            "CudaGraphRunner",
+        ),
+    ),
+    (
+        "moe_weight_load",
+        (
+            "expert_data.copy_",
+            "_load_w13",
+            "_load_w2",
+            "fused_moe_triton",
+            "do_load_weights",
+        ),
+    ),
+    (
+        "init_attention_backends",
+        (
+            "init_attention_backends",
+            "init_all_attention_backends",
+            "hcu_mla_backend",
+            "create_hcu_mla_backend",
+            "build_attention_backends",
+        ),
+    ),
+    (
         "engine_ready_wait",
         (
             "Timed out waiting for engine core",
@@ -309,6 +386,8 @@ _STAGE_HINTS = (
             "force killing remaining process",
             "signal=SIGTERM",
             "send sigterm to process",
+            "Received SIGTERM",
+            "SIGTERM received",
         ),
     ),
     (
@@ -335,7 +414,11 @@ CATEGORY_LABELS = {
     "hcu_patch_compat": "HCU patch/BoltOPs 签名不兼容",
     "no_accelerator": "无可用加速器/GPU（HCU/CUDA 不可用）",
     "deepgemm_cus_none": "DeepGEMM 初始化失败（DEEPGEMM_GPU_CUS=None）",
+    "hcu_rope_bf16_unsupported": "HCU RoPE JIT 不支持 bfloat16（仅 float32）",
     "kernel_vmfault": "HCU/HIP KERNEL VMFault（非法地址访问）",
+    "moe_weight_shape_mismatch": "MoE expert 权重 shape 与 TP/量化布局不一致",
+    "cuda_graph_dtype_mismatch": "Cuda graph 捕获时 matmul dtype 混用",
+    "hcu_mla_page_size_none": "hcu_mla backend 要求 page_size 固定值但读到 None",
     "dist_network_error": "分布式网络断连（DistNetworkError/TCPStore）",
     "nccl_error": "NCCL/分布式通信错误",
     "oom_pin_memory": "load_model 后 UvaBuffer/pin_memory OOM",
@@ -367,11 +450,15 @@ ROOT_RULE_ORDER = (
     "kv_cache_max_len_exceeded",
     "no_kv_cache_mem",
     "quant_config_mismatch",
+    "hcu_mla_page_size_none",
     "arch_kernel_unsupported",
     "hcu_patch_compat",
     "no_accelerator",
     "deepgemm_cus_none",
+    "hcu_rope_bf16_unsupported",
     "kernel_vmfault",
+    "moe_weight_shape_mismatch",
+    "cuda_graph_dtype_mismatch",
     "dist_network_error",
     "nccl_error",
     "oom_pin_memory",
@@ -464,8 +551,16 @@ def infer_stage(text, category):
         return "device_detect"
     if category == "deepgemm_cus_none":
         return "deepgemm_init"
+    if category == "hcu_rope_bf16_unsupported":
+        return "cuda_graph_capture"
     if category == "kernel_vmfault":
         return "kernel_vmfault"
+    if category == "moe_weight_shape_mismatch":
+        return "moe_weight_load"
+    if category == "cuda_graph_dtype_mismatch":
+        return "cuda_graph_capture"
+    if category == "hcu_mla_page_size_none":
+        return "init_attention_backends"
     if category in ("dist_network_error", "nccl_error"):
         return "init_device_distributed"
     if category == "rpc_call_timeout":
@@ -498,13 +593,19 @@ def resolve_family(category):
         "kv_cache_max_len_exceeded",
     ):
         return "gpu_memory"
-    if cat == "quant_config_mismatch":
+    if cat in (
+        "quant_config_mismatch",
+        "moe_weight_shape_mismatch",
+        "cuda_graph_dtype_mismatch",
+        "hcu_mla_page_size_none",
+    ):
         return "config"
     if cat in (
         "arch_kernel_unsupported",
         "hcu_patch_compat",
         "no_accelerator",
         "deepgemm_cus_none",
+        "hcu_rope_bf16_unsupported",
         "kernel_vmfault",
     ):
         return "platform_compat"
@@ -691,6 +792,94 @@ def _match_kernel_vmfault(text):
     return None
 
 
+def _match_hcu_rope_bf16_unsupported(text):
+    # type: (str) -> Optional[Tuple[str, str]]
+    """HCU rope.cuh JIT 仅允许 float32，bfloat16 触发 tvm InternalError。"""
+    text = text or ""
+    snip = _first_match(_HCU_ROPE_BF16_ROOT_RE, text)
+    if not snip:
+        return None
+    if not (
+        _HCU_ROPE_TVM_RE.search(text)
+        or _contains_any(
+            text,
+            (
+                "rope.cuh",
+                "apply_rope_inplace",
+                "apply_rope_with_cos_sin_cache_inplace",
+                "tvm.error.InternalError",
+                "run_rope",
+            ),
+        )
+    ):
+        return None
+    # 统一展示为 Root cause 正文（去掉前缀）
+    snip = re.sub(r"^- Root cause:\s*", "", snip, flags=re.IGNORECASE).strip()
+    if "dtype value" not in snip.lower():
+        snip = "Dtype value [bfloat16] not in the allowed options: [float32]"
+    return "hcu_rope_bf16_unsupported", snip
+
+
+def _match_moe_weight_shape_mismatch(text):
+    # type: (str) -> Optional[Tuple[str, str]]
+    """MoE fused_moe weight_loader 中 expert_data.copy_ shape 不一致。"""
+    text = text or ""
+    snip = _first_match(_MOE_WEIGHT_SHAPE_RE, text) or _first_match(
+        _MOE_WEIGHT_SHAPE_LOOSE_RE, text
+    )
+    if not snip:
+        return None
+    if not _contains_any(
+        text,
+        (
+            "expert_data.copy_",
+            "_load_w13",
+            "_load_w2",
+            "fused_moe_triton",
+            "do_load_weights",
+            "weight_loader",
+        ),
+    ):
+        return None
+    if not snip.lower().startswith("runtimeerror"):
+        snip = "RuntimeError: " + snip
+    return "moe_weight_shape_mismatch", snip
+
+
+def _match_cuda_graph_dtype_mismatch(text):
+    # type: (str) -> Optional[Tuple[str, str]]
+    """Cuda graph capture 时 mat1/mat2 dtype 不一致（如 BF16 vs Half）。"""
+    snip = _first_match(_CUDA_GRAPH_DTYPE_RE, text) or _first_match(
+        _MATMUL_DTYPE_MISMATCH_RE, text
+    )
+    if not snip:
+        return None
+    # 无 Capture 包装时，要求同 log 有 graph 捕获线索，避免误伤其它 matmul
+    if "Capture cuda graph failed" not in snip and not _contains_any(
+        text or "",
+        (
+            "Capture cuda graph failed",
+            "capture_cuda_graphs",
+            "init_cuda_graphs",
+            "CudaGraphRunner",
+        ),
+    ):
+        return None
+    return "cuda_graph_dtype_mismatch", snip
+
+
+def _match_hcu_mla_page_size_none(text):
+    # type: (str) -> Optional[Tuple[str, str]]
+    snip = _first_match(_HCU_MLA_PAGE_SIZE_RE, text) or _first_match(
+        _HCU_MLA_PAGE_SIZE_LOOSE_RE, text
+    )
+    if snip:
+        if not snip.lower().startswith("valueerror"):
+            snip = "ValueError: " + snip
+        return "hcu_mla_page_size_none", snip
+    return None
+
+
 def _match_engine_ready_timeout(text):
     # type: (str) -> Optional[Tuple[str, str]]
     snip = _first_match(_ENGINE_READY_TIMEOUT_RE, text)
@@ -837,6 +1026,11 @@ def _match_process_killed(text):
         ),
     ):
         return "process_killed", snip
+    # uvicorn/sglang: Received SIGTERM / SIGTERM received（无更具体根因时）
+    snip = _first_match(_SIGTERM_RECEIVED_RE, text)
+    if snip:
+        snip = re.sub(r"\s+", " ", snip).strip()
+        return "process_killed", snip
     return None
 
 
@@ -845,11 +1039,15 @@ _ROOT_MATCHERS = {
     "kv_cache_max_len_exceeded": _match_kv_cache_max_len_exceeded,
     "no_kv_cache_mem": _match_no_kv_cache_mem,
     "quant_config_mismatch": _match_quant_config_mismatch,
+    "hcu_mla_page_size_none": _match_hcu_mla_page_size_none,
     "arch_kernel_unsupported": _match_arch_kernel_unsupported,
     "hcu_patch_compat": _match_hcu_patch_compat,
     "no_accelerator": _match_no_accelerator,
     "deepgemm_cus_none": _match_deepgemm_cus_none,
+    "hcu_rope_bf16_unsupported": _match_hcu_rope_bf16_unsupported,
     "kernel_vmfault": _match_kernel_vmfault,
+    "moe_weight_shape_mismatch": _match_moe_weight_shape_mismatch,
+    "cuda_graph_dtype_mismatch": _match_cuda_graph_dtype_mismatch,
     "dist_network_error": _match_dist_network_error,
     "nccl_error": _match_nccl_error,
     "oom_pin_memory": _match_oom_pin_memory,

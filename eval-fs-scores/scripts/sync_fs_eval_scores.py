@@ -133,7 +133,6 @@ TEST_PERSON_ALIASES = {
     "gbj": "郭冰洁",
     "zhumc": "朱明翠",
     "huyq": "胡雅晴",
-    "zhaozg": "赵自广",
     "wenrh": "温瑞华",
     "shantf": "单腾飞",
     "guoy": "郭祎",

@@ -1,26 +1,34 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""飞书 eval 共同报错汇总（外层编排，不含报错类型识别）。
+"""飞书 eval 共同报错汇总（提取 / 汇总 / 报告 / 落盘）。
 
 流程:
-  读表/筛行 → classify_server_log_path(单 log 归类+指纹)
-  → 按指纹跨模型聚合 → 拼 markdown → 写云盘
+  remote_log_fetch.acquire_eval_logs（读表+取 log）
+  → classify（单 log）→ 指纹聚合 → markdown → 云盘/回写/卡片
 
 报错类型识别与归类只在 classify_server_log_errors；新增类型无需改本文件。
 
 用法（推荐经 Skill 入口）:
   .claude/skills/errors-fingerprint-sum/run
   .claude/skills/errors-fingerprint-sum/run -sh 2
-  .claude/skills/errors-fingerprint-sum/run -ms DeepSeek-R1 -ss qwen
+  .claude/skills/errors-fingerprint-sum/run -ms DeepSeek-R1
+  .claude/skills/errors-fingerprint-sum/run -ss qwen
   .claude/skills/errors-fingerprint-sum/run --ts 20251114_1013
+  .claude/skills/errors-fingerprint-sum/run --ts 20261121 --ts-to 20261121
   .claude/skills/errors-fingerprint-sum/run --ts 20251114_0000 --ts-to 20251114_2359
   .claude/skills/errors-fingerprint-sum/run --write-list
   .claude/skills/errors-fingerprint-sum/run -wr-l
   .claude/skills/errors-fingerprint-sum/run --ts 20261116_0110 --ts-to 20261117_0110 -wr-l --send-card
 
-CLI 仅: -sh / --url / --folder / -ms / -ss / --ts / --ts-to / --send-card / --write-list / -wr-l
+CLI 仅: -sh / --url / --folder / -ms / -ss / --ts / --ts-to / --send-card
+      / --write-list / -wr-l / --discover / --login-host
+      / --local-logs / --local-only / --remote-log / --log-tail-bytes / --totp
+注意: -ms 与 -ss 互斥，不可同时使用
+      --local-logs 与 discover/login-host/remote/local-only/-wr-l/-ms/-ss/--ts 互斥
+      （不读表、不连集群，只扫本地目录 *.log；仍写云盘）
 凭据: ~/.dcu_nodes_creds 的 feishu.app_id / app_secret；发卡片还需 user_open_id
       或环境变量 FEISHU_USER_OPEN_ID
+远程 log 顺序: --discover 扫节点 → 用户提供 --login-host CLUSTER=IP → 直连再查 log
 本文件归属 Skill errors-fingerprint-sum；报错类型识别在同目录 classify_server_log_errors.py。
 
 --write-list / -wr-l: 回写得分表（相对 log时间戳列）
@@ -47,28 +55,55 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 try:
     from classify_server_log_errors import (
         FAMILY_LABELS,
-        classify_server_log_path,
+        classify_server_log,
+    )
+    from remote_log_fetch import (
+        CREDS_FILE,
+        DEFAULT_LOG_TAIL_BYTES,
+        DEFAULT_SCORE_URL,
+        DEFAULT_SHEET_INDEX,
+        FEISHU_BASE,
+        AcquireError,
+        _http_request,
+        acquire_eval_logs,
+        acquire_local_dir_logs,
+        cell_text,
+        col_letter,
+        get_feishu_token,
+        load_feishu_creds,
+        parse_login_hosts,
+        parse_multi_values,
     )
 except ImportError:  # pragma: no cover - package-style fallback
     from .classify_server_log_errors import (  # type: ignore
         FAMILY_LABELS,
-        classify_server_log_path,
+        classify_server_log,
+    )
+    from .remote_log_fetch import (  # type: ignore
+        CREDS_FILE,
+        DEFAULT_LOG_TAIL_BYTES,
+        DEFAULT_SCORE_URL,
+        DEFAULT_SHEET_INDEX,
+        FEISHU_BASE,
+        AcquireError,
+        _http_request,
+        acquire_eval_logs,
+        acquire_local_dir_logs,
+        cell_text,
+        col_letter,
+        get_feishu_token,
+        load_feishu_creds,
+        parse_login_hosts,
+        parse_multi_values,
     )
 
 ssl._create_default_https_context = ssl._create_unverified_context
 
-FEISHU_BASE = "https://open.feishu.cn/open-apis"
-CREDS_FILE = os.path.expanduser("~/.dcu_nodes_creds")
 
-DEFAULT_SCORE_URL = (
-    "https://kcnm6g5dkw5p.feishu.cn/wiki/"
-    "FTy6w31rRi2042kkD7BcTgeZnfp"
-)
 DEFAULT_FOLDER_URL = (
     "https://kcnm6g5dkw5p.feishu.cn/drive/folder/"
     "KxpFfR0SxlqH7AderQWcRonFnFc"
 )
-DEFAULT_SHEET_INDEX = 1
 MIN_COMMON_MODELS = 2
 # 相对 log时间戳列：+3 category，+4 关键报错（root_snippet 单行）
 CATEGORY_COL_OFFSET = 3
@@ -78,235 +113,19 @@ HEADER_KEY_ERROR = "关键报错"
 KEY_ERROR_MAX_LEN = 220
 _SHEET_WRITE_BATCH = 80
 
-_WIKI_PATH_RE = re.compile(
-    r"(?:feishu\.cn|larksuite\.com)/wiki/([a-zA-Z0-9_-]+)",
-    re.IGNORECASE,
-)
-_SHEETS_PATH_RE = re.compile(
-    r"(?:feishu\.cn|larksuite\.com)/sheets/([a-zA-Z0-9_-]+)",
-    re.IGNORECASE,
-)
 _DRIVE_FOLDER_RE = re.compile(
     r"(?:feishu\.cn|larksuite\.com)/drive/folder/([a-zA-Z0-9_-]+)",
     re.IGNORECASE,
 )
-_SHEET_QUERY_RE = re.compile(r"[?&]sheet=([A-Za-z0-9_-]+)")
 _FW_VER_RE = re.compile(
     r"(?i)^\s*(vllm|sglang)\s*[-_]?\s*([0-9]+(?:\.[0-9]+)*)"
 )
 _PAREN_RE = re.compile(r"[（(]([^）)]+)[）)]")
-_TS_FULL_RE = re.compile(r"(\d{8})_(\d{6})")
-_TS_MIN_RE = re.compile(r"^(\d{8})_(\d{4})$")
-_TS_SEC_RE = re.compile(r"^(\d{8})_(\d{6})$")
-_LOG_PATH_RE = re.compile(
-    r"(^/|^~|[\\/].*\.log$|/yx_dockerspace/|/team_run_docker_logs/)",
-    re.IGNORECASE,
-)
-
-MODEL_ALIASES = {
-    "dpskv4pro": "deepseekv4pro",
-    "dpskv4pro0813": "deepseekv4pro0813",
-    "glm47": "glm47",
-    "glm4.7": "glm47",
-    "glm5": "glm5",
-    "glm51": "glm51",
-    "glm5.1": "glm51",
-    "glm52": "glm52",
-    "glm5.2": "glm52",
-    "glm53": "glm53",
-    "glm5.3": "glm53",
-    "glm53flash": "glm53flash",
-    "glm5.3flash": "glm53flash",
-}
-
-_FEISHU_DIRECT = urllib.request.build_opener(
-    urllib.request.ProxyHandler({}),
-    urllib.request.HTTPSHandler(),
-)
-_FEISHU_DEFAULT = urllib.request.build_opener()
 
 
 # ---------------------------------------------------------------------------
 # HTTP / Feishu basics
 # ---------------------------------------------------------------------------
-
-
-def _is_feishu_ssl_timeout_error(exc):
-    # type: (BaseException) -> bool
-    text = str(exc).lower()
-    needles = (
-        "ssl",
-        "handshake",
-        "timed out",
-        "timeout",
-        "the read operation timed out",
-        "connection reset",
-        "temporarily unavailable",
-    )
-    return any(n in text for n in needles)
-
-
-def _is_proxy_tunnel_error(exc):
-    # type: (BaseException) -> bool
-    text = str(exc).lower()
-    return "tunnel connection failed" in text or "407 proxy" in text
-
-
-def _http_request(method, url, headers=None, body=None, timeout=30, raw_body=None):
-    # type: (str, str, Optional[dict], Optional[dict], int, Optional[bytes]) -> dict
-    data = raw_body
-    req_headers = dict(headers or {})
-    if body is not None:
-        data = json.dumps(body).encode("utf-8")
-        req_headers.setdefault("Content-Type", "application/json; charset=utf-8")
-
-    last_exc = None  # type: Optional[BaseException]
-    openers = (_FEISHU_DIRECT, _FEISHU_DEFAULT)
-    for opener_idx, opener in enumerate(openers):
-        for attempt in range(2):
-            req = urllib.request.Request(
-                url, data=data, headers=req_headers, method=method
-            )
-            try:
-                with opener.open(req, timeout=timeout) as resp:
-                    raw = resp.read().decode("utf-8", errors="replace")
-                    return json.loads(raw) if raw else {}
-            except urllib.error.HTTPError as exc:
-                raw = exc.read().decode("utf-8", errors="replace")
-                try:
-                    return json.loads(raw)
-                except ValueError:
-                    raise RuntimeError(
-                        "HTTP {0}: {1}".format(exc.code, raw[:500])
-                    ) from exc
-            except (urllib.error.URLError, OSError, ssl.SSLError) as exc:
-                last_exc = exc
-                if opener_idx == 0 and (
-                    _is_proxy_tunnel_error(exc)
-                    or "nodename nor servname" in str(exc).lower()
-                    or "name or service not known" in str(exc).lower()
-                ):
-                    break
-                if attempt == 0 and _is_feishu_ssl_timeout_error(exc):
-                    time.sleep(0.5)
-                    continue
-                if opener_idx + 1 < len(openers):
-                    break
-                raise RuntimeError("飞书 HTTP 请求失败: {0}".format(exc)) from exc
-
-    raise RuntimeError("飞书 HTTP 请求失败: {0}".format(last_exc))
-
-
-def get_feishu_token(app_id, app_secret):
-    # type: (str, str) -> str
-    result = _http_request(
-        "POST",
-        "{0}/auth/v3/tenant_access_token/internal".format(FEISHU_BASE),
-        body={"app_id": app_id, "app_secret": app_secret},
-    )
-    if result.get("code") != 0:
-        raise RuntimeError(
-            "飞书 token 失败 code={0} msg={1}".format(
-                result.get("code"), result.get("msg")
-            )
-        )
-    return result["tenant_access_token"]
-
-
-def load_feishu_creds(creds_path=None):
-    # type: (Optional[str]) -> Dict[str, str]
-    path = os.path.expanduser(creds_path or CREDS_FILE)
-    example = (
-        '{\n'
-        '  "feishu": {\n'
-        '    "app_id": "cli_xxx",\n'
-        '    "app_secret": "xxx",\n'
-        '    "user_open_id": "ou_xxx"\n'
-        '  }\n'
-        '}'
-    )
-    if not os.path.isfile(path):
-        raise RuntimeError("未找到凭据文件 {0}，请写入：\n{1}".format(path, example))
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh) or {}
-        feishu = data.get("feishu") or {}
-        app_id = str(feishu.get("app_id") or "").strip()
-        app_secret = str(feishu.get("app_secret") or "").strip()
-        user_open_id = str(
-            feishu.get("user_open_id")
-            or os.environ.get("FEISHU_USER_OPEN_ID")
-            or ""
-        ).strip()
-    except (OSError, ValueError, TypeError) as exc:
-        raise RuntimeError(
-            "读取飞书凭据失败 ({0}): {1}".format(path, exc)
-        ) from exc
-    if not app_id or not app_secret:
-        raise RuntimeError(
-            "已找到 {0}，但 feishu.app_id / feishu.app_secret 为空或不完整，请写入：\n{1}".format(
-                path, example
-            )
-        )
-    return {
-        "app_id": app_id,
-        "app_secret": app_secret,
-        "user_open_id": user_open_id,
-        "source": path,
-    }
-
-
-def extract_wiki_or_sheet_token(link):
-    # type: (str) -> Tuple[str, str]
-    raw = (link or "").strip()
-    if not raw:
-        raise ValueError("飞书链接不能为空")
-    wiki_m = _WIKI_PATH_RE.search(raw)
-    if wiki_m:
-        return "wiki", wiki_m.group(1)
-    sheets_m = _SHEETS_PATH_RE.search(raw)
-    if sheets_m:
-        return "sheet", sheets_m.group(1)
-    if re.match(r"^[a-zA-Z0-9_-]+$", raw):
-        return "wiki", raw
-    raise ValueError("无法从链接解析 token: {0}".format(link))
-
-
-def resolve_spreadsheet_token(link, access_token):
-    # type: (str, str) -> str
-    kind, token = extract_wiki_or_sheet_token(link)
-    if kind == "sheet":
-        return token
-    result = _http_request(
-        "GET",
-        "{0}/wiki/v2/spaces/get_node?token={1}".format(FEISHU_BASE, token),
-        headers={"Authorization": "Bearer {0}".format(access_token)},
-    )
-    if result.get("code", -1) != 0:
-        raise RuntimeError(
-            "查询 Wiki 节点失败 code={0} msg={1}".format(
-                result.get("code"), result.get("msg")
-            )
-        )
-    node = (result.get("data") or {}).get("node") or {}
-    obj_type = str(node.get("obj_type") or "").strip()
-    obj_token = str(node.get("obj_token") or "").strip()
-    title = str(node.get("title") or token).strip()
-    if obj_type != "sheet" or not obj_token:
-        raise RuntimeError(
-            "Wiki 节点「{0}」类型为 {1}，不是电子表格".format(
-                title, obj_type or "unknown"
-            )
-        )
-    return obj_token
-
-
-def sheet_id_from_url(link, fallback=""):
-    # type: (str, str) -> str
-    m = _SHEET_QUERY_RE.search(link or "")
-    if m:
-        return m.group(1)
-    return (fallback or "").strip()
 
 
 def extract_folder_token(link_or_token):
@@ -320,84 +139,6 @@ def extract_folder_token(link_or_token):
     if re.match(r"^[a-zA-Z0-9_-]+$", raw):
         return raw
     raise ValueError("无法从链接解析文件夹 token: {0}".format(link_or_token))
-
-
-def list_spreadsheet_sheets(spreadsheet_token, access_token):
-    # type: (str, str) -> List[dict]
-    result = _http_request(
-        "GET",
-        "{0}/sheets/v3/spreadsheets/{1}/sheets/query".format(
-            FEISHU_BASE, spreadsheet_token
-        ),
-        headers={"Authorization": "Bearer {0}".format(access_token)},
-    )
-    if result.get("code", -1) != 0:
-        raise RuntimeError(
-            "查询工作表失败 code={0} msg={1}".format(
-                result.get("code"), result.get("msg")
-            )
-        )
-    sheets = (result.get("data") or {}).get("sheets") or []
-    if not sheets:
-        raise RuntimeError("电子表格无可用工作表")
-    return sheets
-
-
-def pick_sheet_by_index(sheets, index):
-    # type: (List[dict], int) -> Tuple[str, str]
-    if not sheets:
-        raise RuntimeError("电子表格无子表")
-    if index < 1 or index > len(sheets):
-        raise RuntimeError(
-            "子表序号 {0} 无效（共 {1} 个）".format(index, len(sheets))
-        )
-    target = sheets[index - 1]
-    sid = str(target.get("sheet_id") or "").strip()
-    if not sid:
-        raise RuntimeError("无法解析子表 sheet_id")
-    return sid, str(target.get("title") or "")
-
-
-def resolve_sheet_id_and_title(spreadsheet_token, access_token, sheet_index, url):
-    # type: (str, str, int, str) -> Tuple[str, str]
-    sheets = list_spreadsheet_sheets(spreadsheet_token, access_token)
-    hint = sheet_id_from_url(url)
-    if hint:
-        for sh in sheets:
-            if str(sh.get("sheet_id") or "").strip() == hint:
-                return hint, str(sh.get("title") or "")
-        # hint 存在但不在列表：仍用 hint，标题未知
-        return hint, ""
-    return pick_sheet_by_index(sheets, int(sheet_index))
-
-
-def fetch_sheet_range(spreadsheet_token, sheet_id, access_token, end_col="Z"):
-    # type: (str, str, str, str) -> List[List]
-    # 默认读到 Z：log时间戳列位置不固定，由表头定位，需留足列宽
-    end = (end_col or "Z").strip().upper()
-    range_name = "{0}!A:{1}".format(sheet_id, end)
-    encoded = urllib.parse.quote(range_name, safe="")
-    url = (
-        "{0}/sheets/v2/spreadsheets/{1}/values/{2}"
-        "?valueRenderOption=ToString".format(
-            FEISHU_BASE, spreadsheet_token, encoded
-        )
-    )
-    result = _http_request(
-        "GET",
-        url,
-        headers={"Authorization": "Bearer {0}".format(access_token)},
-    )
-    if result.get("code", -1) != 0:
-        raise RuntimeError(
-            "读取表格失败 code={0} msg={1}".format(
-                result.get("code"), result.get("msg")
-            )
-        )
-    values = (result.get("data") or {}).get("valueRange", {}).get("values") or []
-    if not values:
-        values = (result.get("data") or {}).get("values") or []
-    return values
 
 
 def as_plain_text(value):
@@ -698,16 +439,6 @@ def import_markdown_docx(md_text, folder_token, doc_name, access_token):
 # ---------------------------------------------------------------------------
 
 
-def cell_text(row, idx):
-    # type: (Sequence[Any], int) -> str
-    if idx < 0 or idx >= len(row):
-        return ""
-    val = row[idx]
-    if val is None:
-        return ""
-    return str(val).strip()
-
-
 def parse_framework_version(sheet_title):
     # type: (str) -> Tuple[str, str]
     text = (sheet_title or "").strip()
@@ -761,234 +492,6 @@ def doc_file_name(framework, version, image_time, run_dt):
     return "报错汇总_{0}_{1}_{2}_{3}".format(
         framework.lower(), version, image_time or "unknown", run_ts
     )
-
-
-def is_log_path_cell(value):
-    # type: (str) -> bool
-    text = (value or "").strip()
-    if not text:
-        return False
-    return bool(_LOG_PATH_RE.search(text))
-
-
-def parse_multi_values(raw_list):
-    # type: (Optional[Sequence[str]]) -> List[str]
-    if not raw_list:
-        return []
-    out = []  # type: List[str]
-    seen = set()  # type: set
-    for chunk in raw_list:
-        for part in re.split(r"[,，;；]", str(chunk or "")):
-            item = part.strip()
-            if not item or item in seen:
-                continue
-            seen.add(item)
-            out.append(item)
-    return out
-
-
-def normalize_model_key(name):
-    # type: (str) -> str
-    raw = (name or "").strip().lower()
-    key = re.sub(r"[^a-z0-9]+", "", raw)
-    return MODEL_ALIASES.get(key, key)
-
-
-def model_filter_match(sheet_model, wanted_models):
-    # type: (str, Sequence[str]) -> bool
-    if not wanted_models:
-        return True
-    skey = normalize_model_key(sheet_model)
-    for w in wanted_models:
-        if skey == normalize_model_key(w):
-            return True
-    return False
-
-
-def series_filter_match(sheet_model, series_list):
-    # type: (str, Sequence[str]) -> bool
-    if not series_list:
-        return True
-    s_norm = normalize_model_key(sheet_model)
-    s_raw = (sheet_model or "").lower()
-    for ser in series_list:
-        ser_n = normalize_model_key(ser)
-        ser_raw = (ser or "").strip().lower()
-        if not ser_n and not ser_raw:
-            continue
-        if ser_n and s_norm.startswith(ser_n):
-            return True
-        if ser_raw and ser_raw in s_raw:
-            return True
-        if ser_raw in ("dpsk", "deepseek") and (
-            s_norm.startswith("deepseek") or s_norm.startswith("dpsk")
-        ):
-            return True
-    return False
-
-
-def parse_filter_ts(raw, default_sec):
-    # type: (str, str) -> Optional[int]
-    """解析 YYYYMMDD_HHMM / YYYYMMDD_HHMMSS → int YYYYMMDDHHMMSS。"""
-    text = (raw or "").strip()
-    if not text:
-        return None
-    m = _TS_SEC_RE.match(text)
-    if m:
-        return int(m.group(1) + m.group(2))
-    m = _TS_MIN_RE.match(text)
-    if m:
-        return int(m.group(1) + m.group(2) + default_sec)
-    # 宽松：从文本抽
-    m2 = _TS_FULL_RE.search(text)
-    if m2:
-        return int(m2.group(1) + m2.group(2))
-    m3 = re.search(r"(\d{8})_(\d{4})\b", text)
-    if m3:
-        return int(m3.group(1) + m3.group(2) + default_sec)
-    raise ValueError(
-        "时间格式无效: {0!r}（期望 YYYYMMDD_HHMM 或 YYYYMMDD_HHMMSS）".format(raw)
-    )
-
-
-def parse_ts_from_text(text):
-    # type: (str) -> Optional[int]
-    """从文本抽 YYYYMMDD_HHMMSS / YYYYMMDD_HHMM → int YYYYMMDDHHMMSS。"""
-    raw = (text or "").strip()
-    if not raw:
-        return None
-    m = _TS_FULL_RE.search(raw)
-    if m:
-        try:
-            return int(m.group(1) + m.group(2))
-        except ValueError:
-            pass
-    m = re.search(r"(\d{8})_(\d{4})\b", raw)
-    if m:
-        try:
-            return int(m.group(1) + m.group(2) + "00")
-        except ValueError:
-            pass
-    return None
-
-
-def extract_row_timestamp(log_path, one_line, sheet_log_ts=""):
-    # type: (str, str, str) -> Optional[int]
-    """优先表格 log时间戳（非空），否则回退路径时间戳。
-
-    one_line 仅作最后兜底（无表时间且路径也抽不出时）。
-    """
-    _ = one_line  # 保留参数兼容；优先序不再依赖一行日志
-    if (sheet_log_ts or "").strip():
-        ts = parse_ts_from_text(sheet_log_ts)
-        if ts is not None:
-            return ts
-    ts = parse_ts_from_text(log_path)
-    if ts is not None:
-        return ts
-    return parse_ts_from_text(one_line)
-
-
-def find_log_ts_column(header_row):
-    # type: (Sequence) -> Optional[int]
-    """按表头名定位 log时间戳列（列号不固定，禁止写死 H）。"""
-    for j in range(len(header_row or [])):
-        t = cell_text(header_row, j).strip()
-        if not t:
-            continue
-        tl = t.lower().replace(" ", "").replace("_", "")
-        # 精确/常见写法
-        if t == "log时间戳" or tl in (
-            "log时间戳",
-            "logtimestamp",
-            "日志时间戳",
-        ):
-            return j
-        if "log时间戳" in t or "日志时间戳" in t:
-            return j
-        if "时间戳" in t and ("log" in tl or "日志" in t):
-            return j
-    return None
-
-
-def col_letter(idx):
-    # type: (int) -> str
-    """0-based 列号 → Excel 列字母（支持超过 Z）。"""
-    n = int(idx) + 1
-    letters = []
-    while n > 0:
-        n, r = divmod(n - 1, 26)
-        letters.append(chr(65 + r))
-    return "".join(reversed(letters)) or "A"
-
-
-def now_ts_int():
-    # type: () -> int
-    return int(datetime.now().strftime("%Y%m%d%H%M%S"))
-
-
-def load_error_rows(values):
-    # type: (List[List]) -> Tuple[List[dict], Optional[int]]
-    """A=模型 B=节点 C=关键词 D=一行日志 E=日志路径。
-
-    时间戳：先查表头定位 log时间戳列；该行有值用表时间，否则回退路径时间。
-    跳过表头/空路径。
-    返回 (rows, log_ts_col)；log_ts_col 为 0-based，未找到则为 None。
-    """
-    rows = []  # type: List[dict]
-    log_ts_col = None  # type: Optional[int]
-    header_scanned = False
-    for i, raw in enumerate(values or []):
-        model = cell_text(raw, 0)
-        node = cell_text(raw, 1)
-        keyword = cell_text(raw, 2)
-        one_line = cell_text(raw, 3)
-        log_path = cell_text(raw, 4)
-        if i == 0 and not header_scanned:
-            header_scanned = True
-            # 表头：含「模型」/ path / 或能定位到 log时间戳
-            headerish = (
-                "模型" in model
-                or "model" in model.lower()
-                or "日志" in log_path
-                or "path" in log_path.lower()
-                or find_log_ts_column(raw) is not None
-            )
-            if headerish:
-                log_ts_col = find_log_ts_column(raw)
-                if log_ts_col is not None:
-                    print(
-                        "表头定位 log时间戳列: {0} (index={1}, 标题={2!r})".format(
-                            col_letter(log_ts_col),
-                            log_ts_col,
-                            cell_text(raw, log_ts_col),
-                        )
-                    )
-                else:
-                    print(
-                        "警告: 表头未找到 log时间戳列，时间筛选将回退为路径时间戳"
-                    )
-                continue
-        sheet_log_ts = ""
-        if log_ts_col is not None:
-            sheet_log_ts = cell_text(raw, log_ts_col).strip()
-        if not log_path or not is_log_path_cell(log_path):
-            continue
-        if not model and not keyword:
-            continue
-        rows.append(
-            {
-                "row_idx": i + 1,
-                "model": model,
-                "node": node,
-                "keyword": keyword,
-                "one_line": one_line,
-                "log_path": log_path,
-                "sheet_log_ts": sheet_log_ts,
-                "ts": extract_row_timestamp(log_path, one_line, sheet_log_ts),
-            }
-        )
-    return rows, log_ts_col
 
 
 def resolve_category_write_cols(log_ts_col):
@@ -1045,50 +548,9 @@ def build_classify_sheet_writes(sheet_id, values, log_ts_col, row_results):
     return value_ranges, cat_col, key_col
 
 
-def filter_rows(rows, models, series, ts_from, ts_to):
-    # type: (List[dict], List[str], List[str], Optional[int], Optional[int]) -> List[dict]
-    out = []  # type: List[dict]
-    for r in rows:
-        if models and not model_filter_match(r.get("model") or "", models):
-            continue
-        if series and not series_filter_match(r.get("model") or "", series):
-            continue
-        if ts_from is not None or ts_to is not None:
-            ts = r.get("ts")
-            if ts is None:
-                continue
-            if ts_from is not None and int(ts) < int(ts_from):
-                continue
-            if ts_to is not None and int(ts) > int(ts_to):
-                continue
-        out.append(r)
-    return out
-
-
 # ---------------------------------------------------------------------------
 # 调 classify（单 log）→ 按指纹跨模型聚合（本模块职责）
 # ---------------------------------------------------------------------------
-
-
-def classify_row(row):
-    # type: (dict) -> dict
-    """对表行对应 log 调用 classify；表侧 model/node 覆盖 log 内 meta。
-
-    返回 classify_server_log_path 的结果 dict（含 ok/error/category/fingerprint...）。
-    """
-    log_path = row.get("log_path") or ""
-    cls = classify_server_log_path(log_path)
-    if not cls.get("ok"):
-        return cls
-    meta = dict(cls.get("meta") or {})
-    sheet_model = (row.get("model") or "").strip()
-    sheet_node = (row.get("node") or "").strip()
-    if sheet_model:
-        meta["model"] = sheet_model
-    if sheet_node:
-        meta["node"] = sheet_node
-    cls["meta"] = meta
-    return cls
 
 
 def aggregate_by_fingerprint(row_results, min_models=None, include_unknown=False):
@@ -1229,17 +691,6 @@ def summarize_by_field(
 def aggregate_common(row_results):
     # type: (List[Tuple[dict, dict]]) -> List[dict]
     return aggregate_by_fingerprint(row_results)
-
-
-def analyze_log_row(row):
-    # type: (dict) -> dict
-    """兼容旧调用：返回 {ok, error, classification}。"""
-    cls = classify_row(row)
-    return {
-        "ok": bool(cls.get("ok")),
-        "error": cls.get("error") or "",
-        "classification": cls,
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -1661,27 +1112,6 @@ def send_feishu_card(card, access_token, receive_id, receive_id_type="open_id"):
     return result
 
 
-def format_ts_underscore(ts_int):
-    # type: (int) -> str
-    """YYYYMMDDHHMMSS → YYYYMMDD_HHMMSS。"""
-    s = "{0:014d}".format(int(ts_int))
-    return "{0}_{1}".format(s[:8], s[8:])
-
-
-def filters_description(models, series, ts_from, ts_to):
-    # type: (List[str], List[str], Optional[int], Optional[int]) -> str
-    parts = []  # type: List[str]
-    if models:
-        parts.append("models=" + ",".join(models))
-    if series:
-        parts.append("series=" + ",".join(series))
-    if ts_from is not None or ts_to is not None:
-        left = format_ts_underscore(ts_from) if ts_from is not None else "-"
-        right = format_ts_underscore(ts_to) if ts_to is not None else "-"
-        parts.append("timestamp {0} - {1}".format(left, right))
-    return "; ".join(parts)
-
-
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -1716,24 +1146,30 @@ def build_arg_parser():
         "--models",
         action="append",
         default=None,
-        help="按模型筛选（可重复/逗号分隔）",
+        help="按模型精确筛选（可重复/逗号分隔；与 -ss 互斥）",
     )
     p.add_argument(
         "-ss",
         "--series",
         action="append",
         default=None,
-        help="按系列筛选（可重复/逗号分隔）",
+        help="按系列前缀/子串筛选（可重复/逗号分隔；与 -ms 互斥）",
     )
     p.add_argument(
         "--ts",
         default=None,
-        help="时间起点 YYYYMMDD_HHMM 或 YYYYMMDD_HHMMSS（缺秒=00）；到现在",
+        help=(
+            "时间起点：YYYYMMDD / YYYYMMDD_HHMM / YYYYMMDD_HHMMSS；"
+            "缺段自动补全（日→000000，分→秒00）；只传起点则到现在"
+        ),
     )
     p.add_argument(
         "--ts-to",
         default=None,
-        help="时间终点 YYYYMMDD_HHMM 或 YYYYMMDD_HHMMSS（缺秒=59）",
+        help=(
+            "时间终点：YYYYMMDD / YYYYMMDD_HHMM / YYYYMMDD_HHMMSS；"
+            "缺段自动补全（日→235959，分→秒59）"
+        ),
     )
     p.add_argument(
         "--send-card",
@@ -1749,88 +1185,212 @@ def build_arg_parser():
             "（root_snippet 单行，上限 {0}）".format(KEY_ERROR_MAX_LEN)
         ),
     )
+    p.add_argument(
+        "--discover",
+        action="store_true",
+        help="只读表并打印集群/节点/样例路径，不连远程、不 classify、不写云盘",
+    )
+    p.add_argument(
+        "--login-host",
+        action="append",
+        default=None,
+        help="集群登录 IP：CLUSTER=IP（可重复），如 net_10_16=10.16.1.8；远程拉 log 必填",
+    )
+    p.add_argument(
+        "--local-logs",
+        default=None,
+        metavar="DIR",
+        help="本地目录模式：递归读 DIR 下 *.log；不读飞书表、不连远端集群（与 -wr-l/discover/远程参数互斥）",
+    )
+    p.add_argument(
+        "--local-only",
+        action="store_true",
+        help="禁止远程拉 log（仅读表内本地路径；仍读飞书表）",
+    )
+    p.add_argument(
+        "--remote-log",
+        action="store_true",
+        help="强制走远程共享盘（忽略本地同名路径）",
+    )
+    p.add_argument(
+        "--log-tail-bytes",
+        type=int,
+        default=DEFAULT_LOG_TAIL_BYTES,
+        help="远程 tail 字节数，默认 {0}".format(DEFAULT_LOG_TAIL_BYTES),
+    )
+    p.add_argument(
+        "--totp",
+        default=None,
+        help="jump 模式远程拉 log 的 TOTP（也可用 LOG_FETCH_TOTP / TOTP_CODE）",
+    )
     return p
 
 
 def main(argv=None):
     # type: (Optional[Sequence[str]]) -> int
+    """汇总入口：acquire logs → classify → 报告 → 落盘飞书。"""
     args = build_arg_parser().parse_args(argv)
     run_dt = datetime.now()
+    local_logs = (args.local_logs or "").strip() or None
 
-    models = parse_multi_values(args.models)
-    series = parse_multi_values(args.series)
+    if local_logs:
+        conflict = []
+        if args.discover:
+            conflict.append("--discover")
+        if args.login_host:
+            conflict.append("--login-host")
+        if args.remote_log:
+            conflict.append("--remote-log")
+        if args.local_only:
+            conflict.append("--local-only")
+        if args.write_list:
+            conflict.append("-wr-l/--write-list")
+        if args.models:
+            conflict.append("-ms/--models")
+        if args.series:
+            conflict.append("-ss/--series")
+        if args.ts or args.ts_to:
+            conflict.append("--ts/--ts-to")
+        if conflict:
+            print(
+                "错误: --local-logs 与 {0} 互斥".format(" / ".join(conflict)),
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            acquired = acquire_local_dir_logs(
+                local_logs, log_tail_bytes=int(args.log_tail_bytes)
+            )
+        except AcquireError as exc:
+            print("错误: {0}".format(exc), file=sys.stderr)
+            return 2
+        except Exception as exc:
+            print("错误: {0}".format(exc), file=sys.stderr)
+            return 2
+    else:
+        try:
+            login_hosts = parse_login_hosts(args.login_host)
+        except ValueError as exc:
+            print("错误: {0}".format(exc), file=sys.stderr)
+            return 2
 
-    ts_from = None  # type: Optional[int]
-    ts_to = None  # type: Optional[int]
-    try:
-        if args.ts:
-            ts_from = parse_filter_ts(args.ts, "00")
-            # 只传 --ts：上界为现在
-            if not args.ts_to:
-                ts_to = now_ts_int()
-        if args.ts_to:
-            ts_to = parse_filter_ts(args.ts_to, "59")
-    except ValueError as exc:
-        print("错误: {0}".format(exc), file=sys.stderr)
-        return 2
+        models = parse_multi_values(args.models)
+        series = parse_multi_values(args.series)
 
-    if ts_from is not None and ts_to is not None and ts_from > ts_to:
-        print("错误: --ts 大于 --ts-to", file=sys.stderr)
-        return 2
+        try:
+            acquired = acquire_eval_logs(
+                url=(args.url or DEFAULT_SCORE_URL).strip(),
+                sheet_index=int(args.sheet),
+                models=models,
+                series=series,
+                ts=args.ts,
+                ts_to=args.ts_to,
+                login_hosts=login_hosts,
+                local_only=bool(args.local_only),
+                force_remote=bool(args.remote_log),
+                log_tail_bytes=int(args.log_tail_bytes),
+                totp=args.totp,
+                discover_only=bool(args.discover),
+            )
+        except AcquireError as exc:
+            print("错误: {0}".format(exc), file=sys.stderr)
+            return 2
+        except Exception as exc:
+            print("错误: {0}".format(exc), file=sys.stderr)
+            return 2
 
-    print("加载飞书凭据: {0}".format(CREDS_FILE))
-    creds = load_feishu_creds()
-    token = get_feishu_token(creds["app_id"], creds["app_secret"])
+    if acquired.get("discover"):
+        return 0
 
-    url = (args.url or DEFAULT_SCORE_URL).strip()
-    spreadsheet_token = resolve_spreadsheet_token(url, token)
-    sheet_id, sheet_title = resolve_sheet_id_and_title(
-        spreadsheet_token, token, int(args.sheet), url
-    )
-    print("表格 token={0}".format(spreadsheet_token))
-    print("子表 index={0} id={1} title={2!r}".format(args.sheet, sheet_id, sheet_title))
-
-    try:
-        framework, version = parse_framework_version(sheet_title)
-    except RuntimeError as exc:
-        print("错误: {0}".format(exc), file=sys.stderr)
-        return 2
-    image_time = extract_image_time(sheet_title)
+    sheet_title = acquired.get("sheet_title") or ""
+    if acquired.get("local_mode"):
+        framework = "local"
+        version = (acquired.get("local_label") or "logs").strip() or "logs"
+        image_time = "local"
+    else:
+        try:
+            framework, version = parse_framework_version(sheet_title)
+        except RuntimeError as exc:
+            print("错误: {0}".format(exc), file=sys.stderr)
+            return 2
+        image_time = extract_image_time(sheet_title)
     print("框架={0} 版本={1} 镜像时间={2}".format(framework, version, image_time))
 
-    values = fetch_sheet_range(spreadsheet_token, sheet_id, token)
-    all_rows, log_ts_col = load_error_rows(values)
-    kept = filter_rows(all_rows, models, series, ts_from, ts_to)
-    filt_desc = filters_description(models, series, ts_from, ts_to)
-    print(
-        "有效报错行 {0}，筛选后 {1}（{2}）".format(
-            len(all_rows), len(kept), filt_desc or "无筛选"
-        )
-    )
+    creds = acquired.get("feishu") or {}
+    token = acquired.get("access_token") or ""
+    spreadsheet_token = acquired.get("spreadsheet_token") or ""
+    sheet_id = acquired.get("sheet_id") or ""
+    values = acquired.get("values") or []
+    log_ts_col = acquired.get("log_ts_col")
+    kept = acquired.get("kept") or []
+    all_rows = acquired.get("all_rows") or []
+    filt_desc = acquired.get("filters_desc") or ""
 
     row_results = []  # type: List[Tuple[dict, dict]]
     classifications = []  # type: List[dict]
     fail_n = 0
-    for row in kept:
-        cls = classify_row(row)
-        if not cls.get("ok"):
+    for item in acquired.get("items") or []:
+        row = item.get("row") or {}
+        if not item.get("ok"):
             fail_n += 1
             print(
                 "  ! 跳过 row={0} model={1}: {2}".format(
-                    row.get("row_idx"), row.get("model"), cls.get("error")
+                    row.get("row_idx"), row.get("model"), item.get("error")
                 )
             )
             continue
+        cls = classify_server_log(item.get("log_text") or "", path=item.get("path") or "")
+        if not cls.get("ok"):
+            fail_n += 1
+            print(
+                "  ! classify 失败 row={0}: {1}".format(
+                    row.get("row_idx"), cls.get("error")
+                )
+            )
+            continue
+        meta = dict(cls.get("meta") or {})
+        # 本地目录：优先用 log 内解析出的 model；否则回退文件名 stem
+        row_model = (row.get("model") or "").strip()
+        cls_model = (meta.get("model") or "").strip()
+        if acquired.get("local_mode"):
+            if cls_model:
+                meta["model"] = cls_model
+            elif row_model:
+                meta["model"] = row_model
+        elif row_model:
+            meta["model"] = row_model
+        if (row.get("node") or "").strip():
+            meta["node"] = (row.get("node") or "").strip()
+        meta["fetch"] = item.get("fetch") or ""
+        if item.get("cluster"):
+            meta["cluster"] = item.get("cluster")
+        cls["meta"] = meta
         print(
-            "  + row={0} model={1} category={2} fingerprint={3}".format(
+            "  + row={0} model={1} category={2} fingerprint={3} fetch={4}{5}".format(
                 row.get("row_idx"),
-                row.get("model"),
+                meta.get("model") or row.get("model"),
                 cls.get("category") or "-",
                 cls.get("fingerprint") or "-",
+                meta.get("fetch") or "-",
+                (" cluster=" + meta["cluster"]) if meta.get("cluster") else "",
             )
         )
+        # 聚合用 row.model 与 meta 对齐
+        if meta.get("model"):
+            row = dict(row)
+            row["model"] = meta["model"]
         row_results.append((row, cls))
         classifications.append(cls)
+
+    if acquired.get("local_mode") and not row_results:
+        print("错误: 本地目录下无成功 classify 的 log", file=sys.stderr)
+        return 1
+
+    report_sheet_index = (
+        int(acquired.get("sheet_index") or 0)
+        if acquired.get("local_mode")
+        else int(args.sheet)
+    )
 
     if args.write_list:
         try:
@@ -1850,25 +1410,17 @@ def main(argv=None):
             print("错误: {0}".format(exc), file=sys.stderr)
             return 2
 
-    # 根因一览(category)：覆盖全部读成功 log（含单模型 / unknown）
     category_groups = summarize_by_field(
-        classifications,
-        "category",
-        min_count=1,
-        include_unknown=True,
+        classifications, "category", min_count=1, include_unknown=True
     )
-    # family 仅调试统计，不再进文档根因一览
     family_groups = summarize_by_field(
         classifications, "family", min_count=1, include_unknown=True
     )
-    # 指纹报错：共性(≥2模型) + 单模型详情，含 unknown
     groups = aggregate_by_fingerprint(
         row_results, min_models=1, include_unknown=True
     )
     groups_common = [
-        g
-        for g in groups
-        if len(g.get("models") or []) >= MIN_COMMON_MODELS
+        g for g in groups if len(g.get("models") or []) >= MIN_COMMON_MODELS
     ]
     print(
         "根因一览 category={0} / family={1}".format(
@@ -1886,7 +1438,7 @@ def main(argv=None):
         version=version,
         image_time=image_time,
         sheet_title=sheet_title,
-        sheet_index=int(args.sheet),
+        sheet_index=report_sheet_index,
         filters_desc=filt_desc,
         kept_rows=len(kept),
         fail_rows=fail_n,
@@ -1900,7 +1452,7 @@ def main(argv=None):
         version=version,
         image_time=image_time,
         sheet_title=sheet_title,
-        sheet_index=int(args.sheet),
+        sheet_index=report_sheet_index,
         filters_desc=filt_desc,
         total_rows=len(all_rows),
         kept_rows=len(kept),
@@ -1963,7 +1515,6 @@ def main(argv=None):
         send_feishu_card(card, token, receive_id)
         print("飞书卡片已发送")
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

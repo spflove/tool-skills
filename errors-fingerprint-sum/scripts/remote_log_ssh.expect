@@ -1,0 +1,98 @@
+#!/usr/bin/expect -f
+# 建立 / 复用 SSH ControlMaster，执行 REMOTE_CMD（默认 true 仅建连）
+#
+# env:
+#   MODE          jump|direct
+#   SSH_HOST SSH_PORT SSH_USER SSH_PASSWORD
+#   TOTP_CODE     jump 必填
+#   CTRL_PATH     ControlPath socket
+#   REMOTE_CMD    远端命令
+#   CHECK_ALIVE   1=只建连
+
+if {[info exists env(LOG_FETCH_EXPECT_TIMEOUT)] && $env(LOG_FETCH_EXPECT_TIMEOUT) ne ""} {
+    set timeout $env(LOG_FETCH_EXPECT_TIMEOUT)
+} else {
+    set timeout 120
+}
+
+if {[info exists env(SSH_ASKPASS)]} { unset env(SSH_ASKPASS) }
+set env(SSH_ASKPASS_REQUIRE) never
+if {[info exists env(DISPLAY)]} { set env(DISPLAY) "" }
+log_user 0
+
+foreach var {MODE SSH_HOST SSH_PORT SSH_USER SSH_PASSWORD CTRL_PATH REMOTE_CMD} {
+    if {![info exists env($var)] || $env($var) eq ""} {
+        if {$var eq "SSH_PASSWORD" || $var eq "REMOTE_CMD"} {
+            continue
+        }
+        puts stderr "ERROR: env $var 未设置"
+        exit 1
+    }
+}
+
+set MODE $env(MODE)
+set HOST $env(SSH_HOST)
+set PORT $env(SSH_PORT)
+set USER $env(SSH_USER)
+set PASSWORD ""
+if {[info exists env(SSH_PASSWORD)]} { set PASSWORD $env(SSH_PASSWORD) }
+set CTRL $env(CTRL_PATH)
+set REMOTE_CMD "true"
+if {[info exists env(REMOTE_CMD)] && $env(REMOTE_CMD) ne ""} {
+    set REMOTE_CMD $env(REMOTE_CMD)
+}
+set totp ""
+if {[info exists env(TOTP_CODE)]} { set totp $env(TOTP_CODE) }
+
+if {$MODE ne "jump" && $MODE ne "direct"} {
+    puts stderr "ERROR: MODE 必须是 jump 或 direct"
+    exit 1
+}
+if {$MODE eq "jump" && $totp eq ""} {
+    puts stderr "ERROR: jump 模式需要 TOTP_CODE"
+    exit 1
+}
+
+set ssh_opts "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+set ssh_opts "$ssh_opts -o ControlMaster=auto -o ControlPath=$CTRL -o ControlPersist=300"
+if {$MODE eq "jump"} {
+    set ssh_opts "$ssh_opts -o PreferredAuthentications=keyboard-interactive,password -o PubkeyAuthentication=no"
+}
+
+puts stderr "\[ssh-mux\] ${USER}@${HOST}:$PORT mode=$MODE"
+spawn ssh -p $PORT {*}$ssh_opts ${USER}@${HOST} $REMOTE_CMD
+
+set ssh_output ""
+if {$MODE eq "jump"} {
+    expect {
+        "Verification code:" { send "$totp\r"; exp_continue }
+        "verification code:" { send "$totp\r"; exp_continue }
+        "TOTP code:"          { send "$totp\r"; exp_continue }
+        "TOTP:"               { send "$totp\r"; exp_continue }
+        "Authenticator code:" { send "$totp\r"; exp_continue }
+        "authenticator code:" { send "$totp\r"; exp_continue }
+        "password:"           { send "$PASSWORD\r"; exp_continue }
+        "Password:"           { send "$PASSWORD\r"; exp_continue }
+        timeout               { puts stderr "ssh timeout (TOTP/密码)"; exit 8 }
+        eof                   { set ssh_output $expect_out(buffer) }
+    }
+} else {
+    expect {
+        "yes/no"             { send "yes\r"; exp_continue }
+        "Are you sure"       { send "yes\r"; exp_continue }
+        "password:"          { send "$PASSWORD\r"; exp_continue }
+        "Password:"          { send "$PASSWORD\r"; exp_continue }
+        timeout              { puts stderr "ssh timeout"; exit 8 }
+        eof                  { set ssh_output $expect_out(buffer) }
+    }
+}
+
+# 建连成功时 stdout 可能含登录噪声；CHECK_ALIVE 不向外吐内容
+if {![info exists env(CHECK_ALIVE)] || $env(CHECK_ALIVE) ne "1"} {
+    puts -nonewline $ssh_output
+}
+
+catch wait result
+set rc [lindex $result 3]
+if {$rc eq ""} { set rc 0 }
+exit $rc
